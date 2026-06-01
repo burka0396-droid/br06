@@ -26,7 +26,7 @@ import time
 import uuid
 import os
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple, Any
 from enum import Enum
@@ -34,6 +34,7 @@ from collections import defaultdict
 import hashlib
 import hmac
 from urllib.parse import urlencode
+import traceback
 
 import aiohttp
 import websockets
@@ -69,6 +70,9 @@ class BotStatus(Enum):
     KILL_SWITCH_ACTIVE = "KILL_SWITCH_ACTIVE"
     HALTED_CONFIRMATION_REQUIRED = "HALTED_CONFIRMATION_REQUIRED"
     ERROR = "ERROR"
+    BINANCE_CONNECTION_ERROR = "BINANCE_CONNECTION_ERROR"
+    DNS_ERROR = "DNS_ERROR"
+    CONNECTING = "CONNECTING"
 
 @dataclass
 class Config:
@@ -369,7 +373,7 @@ class Database:
                     exit_price: Optional[float] = None, realized_pnl: Optional[float] = None,
                     pnl_pct: Optional[float] = None, reason: str = ""):
         """Insert trade record."""
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         self.execute("""INSERT OR REPLACE INTO trades
             (id, opened_at, closed_at, symbol, side, entry_price, exit_price, qty, margin, notional, leverage, realized_pnl, pnl_pct, reason)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -377,7 +381,7 @@ class Database:
     
     def close_trade(self, trade_id: str, exit_price: float, realized_pnl: float, pnl_pct: float, reason: str = ""):
         """Close trade record."""
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         self.execute("""UPDATE trades SET closed_at=?, exit_price=?, realized_pnl=?, pnl_pct=?, reason=?
             WHERE id=?""",
             (now, exit_price, realized_pnl, pnl_pct, reason, trade_id))
@@ -387,7 +391,7 @@ class Database:
                     status: str = "NEW", requested_qty: float = 0, filled_qty: float = 0,
                     avg_price: float = 0, stop_price: float = 0, raw_json: str = ""):
         """Insert order record."""
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         self.execute("""INSERT INTO orders
             (time, symbol, side, order_type, reduce_only, client_order_id, binance_order_id, status, requested_qty, filled_qty, avg_price, stop_price, raw_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -448,7 +452,7 @@ class Position:
     liquidation_price: float
     unrealized_pnl: float
     unrealized_pnl_pct: float
-    entry_time: datetime = field(default_factory=datetime.utcnow)
+    entry_time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 @dataclass
 class TPOrder:
@@ -464,8 +468,8 @@ class TPOrder:
 
 @dataclass
 class BotState:
-    status: BotStatus = BotStatus.IDLE
-    last_scan_time: datetime = field(default_factory=datetime.utcnow)
+    status: BotStatus = BotStatus.CONNECTING
+    last_scan_time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     open_position: Optional[Position] = None
     open_tp_order: Optional[TPOrder] = None
     last_entry_time: Optional[datetime] = None
@@ -482,7 +486,8 @@ class BotState:
     is_paused: bool = False
     confirmation_required: bool = False
     error_message: str = ""
-    last_update: datetime = field(default_factory=datetime.utcnow)
+    last_update: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    binance_connected: bool = False
 
 # ============================================================================
 # BINANCE REST CLIENT
@@ -553,6 +558,13 @@ class BinanceRestClient:
         except asyncio.TimeoutError:
             logger.error(f"Request timeout: {endpoint}")
             raise Exception(f"Request timeout: {endpoint}")
+        except aiohttp.ClientConnectorError as e:
+            if "Cannot resolve host name" in str(e) or "Cannot contact DNS" in str(e):
+                logger.error(f"DNS resolution error: {e}")
+                raise Exception(f"DNS_ERROR: {e}")
+            else:
+                logger.error(f"Connection error: {e}")
+                raise Exception(f"CONNECTION_ERROR: {e}")
         except Exception as e:
             logger.error(f"Request error: {e}")
             raise
@@ -915,68 +927,6 @@ class SignalEngine:
         )
 
 # ============================================================================
-# BINANCE WEBSOCKET CLIENT
-# ============================================================================
-
-class BinanceWebSocketClient:
-    BASE_URL = "wss://fstream.binance.com"
-    
-    def __init__(self):
-        self.market_ws: Optional[websockets.WebSocketClientProtocol] = None
-        self.user_ws: Optional[websockets.WebSocketClientProtocol] = None
-        self.listen_key: Optional[str] = None
-        self.market_connected = False
-        self.user_connected = False
-        self.last_market_ping = time.time()
-        self.last_user_ping = time.time()
-    
-    async def connect_market(self, symbol: str):
-        """Connect to market data stream."""
-        try:
-            stream_name = f"{symbol.lower()}@bookTicker"
-            url = f"{self.BASE_URL}/ws/{stream_name}"
-            
-            self.market_ws = await websockets.connect(url)
-            self.market_connected = True
-            logger.info(f"Market WebSocket connected: {symbol}")
-        except Exception as e:
-            logger.error(f"Market WebSocket connection error: {e}")
-            self.market_connected = False
-    
-    async def disconnect_market(self):
-        """Disconnect market stream."""
-        if self.market_ws:
-            await self.market_ws.close()
-            self.market_connected = False
-    
-    async def connect_user(self, binance_client: BinanceRestClient):
-        """Connect to user data stream."""
-        try:
-            self.listen_key = await binance_client.start_user_stream()
-            url = f"{self.BASE_URL}/ws/{self.listen_key}"
-            
-            self.user_ws = await websockets.connect(url)
-            self.user_connected = True
-            logger.info("User WebSocket connected")
-        except Exception as e:
-            logger.error(f"User WebSocket connection error: {e}")
-            self.user_connected = False
-    
-    async def disconnect_user(self):
-        """Disconnect user stream."""
-        if self.user_ws:
-            await self.user_ws.close()
-            self.user_connected = False
-    
-    async def renew_user_stream(self, binance_client: BinanceRestClient):
-        """Renew user stream listen key."""
-        try:
-            if self.listen_key:
-                await binance_client.renew_user_stream(self.listen_key)
-        except Exception as e:
-            logger.error(f"Error renewing user stream: {e}")
-
-# ============================================================================
 # ORDER MANAGER
 # ============================================================================
 
@@ -1223,11 +1173,8 @@ class RiskManager:
         if not self.config.I_UNDERSTAND_THIS_USES_REAL_MONEY:
             return False, "I_UNDERSTAND_THIS_USES_REAL_MONEY not acknowledged"
         
-        if not bot_state.market_ws_connected:
-            return False, "Market WebSocket not connected"
-        
-        if not bot_state.user_stream_connected:
-            return False, "User stream not connected"
+        if not bot_state.binance_connected:
+            return False, "Binance not connected"
         
         if bot_state.is_paused:
             return False, "Bot is paused"
@@ -1275,7 +1222,6 @@ class LiveTradingBot:
     def __init__(self, config: Config):
         self.config = config
         self.binance = BinanceRestClient(config.BINANCE_API_KEY, config.BINANCE_API_SECRET)
-        self.ws = BinanceWebSocketClient()
         self.signal_engine = SignalEngine(config, self.binance)
         self.order_manager = OrderManager(self.binance, config)
         self.tp_manager = TPManager(self.binance, config)
@@ -1284,68 +1230,103 @@ class LiveTradingBot:
         self.state_manager = BotStateManager()
         self.is_running = False
     
-    async def initialize(self):
-        """Initialize bot."""
-        try:
-            logger.info("Initializing bot...")
+    async def initialize_binance(self):
+        """Initialize Binance connection with retries."""
+        retry_count = 0
+        max_retries = 999999
+        retry_delay = 10
+        
+        while retry_count < max_retries:
+            try:
+                logger.info(f"Initializing Binance connection (attempt {retry_count + 1})...")
+                
+                await self.binance.get_server_time()
+                await self.signal_engine.init()
+                
+                if self.config.BINANCE_API_KEY and self.config.BINANCE_API_SECRET:
+                    account_data, latency = await self.binance.get_account()
+                    self.state_manager.state.rest_latency_ms = latency
+                    await self.state_manager.update_from_account(account_data)
+                
+                self.state_manager.state.binance_connected = True
+                self.state_manager.state.status = BotStatus.IDLE
+                self.state_manager.state.error_message = ""
+                logger.info("✅ Binance connection successful!")
+                return True
             
-            await self.binance.get_server_time()
-            await self.signal_engine.init()
-            
-            account_data, latency = await self.binance.get_account()
-            self.state_manager.state.rest_latency_ms = latency
-            await self.state_manager.update_from_account(account_data)
-            
-            self.state_manager.state.market_ws_connected = True
-            self.state_manager.state.user_stream_connected = True
-            
-            logger.info("Bot initialized successfully")
-        except Exception as e:
-            logger.error(f"Initialization error: {e}")
-            raise
+            except Exception as e:
+                error_str = str(e)
+                retry_count += 1
+                
+                if "DNS_ERROR" in error_str or "Cannot resolve host" in error_str or "Cannot contact DNS" in error_str:
+                    self.state_manager.state.status = BotStatus.DNS_ERROR
+                    self.state_manager.state.error_message = f"DNS Error: Cannot reach Binance API. Retrying in {retry_delay}s..."
+                    logger.error(f"❌ DNS Error: {e}. Retrying in {retry_delay}s...")
+                else:
+                    self.state_manager.state.status = BotStatus.BINANCE_CONNECTION_ERROR
+                    self.state_manager.state.error_message = f"Connection Error: {error_str[:50]}. Retrying in {retry_delay}s..."
+                    logger.error(f"❌ Binance connection error: {e}. Retrying in {retry_delay}s...")
+                
+                await asyncio.sleep(retry_delay)
+        
+        return False
     
-    async def run(self):
-        """Main bot loop."""
+    async def run_forever(self):
+        """Main bot loop - runs forever with error handling."""
         self.is_running = True
         
         try:
-            await self.initialize()
-            
-            tasks = [
-                asyncio.create_task(self._scan_loop()),
-                asyncio.create_task(self._update_loop()),
-                asyncio.create_task(self._heartbeat_loop()),
-            ]
-            
-            await asyncio.gather(*tasks)
+            while self.is_running:
+                if not self.state_manager.state.binance_connected:
+                    logger.info("Waiting for Binance connection...")
+                    await self.initialize_binance()
+                    if not self.state_manager.state.binance_connected:
+                        await asyncio.sleep(10)
+                        continue
+                
+                tasks = [
+                    asyncio.create_task(self._scan_loop()),
+                    asyncio.create_task(self._update_loop()),
+                    asyncio.create_task(self._heartbeat_loop()),
+                ]
+                
+                await asyncio.gather(*tasks)
         
+        except asyncio.CancelledError:
+            logger.info("Bot task cancelled")
+            self.is_running = False
         except Exception as e:
-            logger.error(f"Bot error: {e}")
+            logger.error(f"Bot error: {e}\n{traceback.format_exc()}")
             self.state_manager.state.status = BotStatus.ERROR
             self.state_manager.state.error_message = str(e)
+            await asyncio.sleep(10)
     
     async def _scan_loop(self):
         """Scan for trading signals."""
-        while self.is_running:
+        while self.is_running and self.state_manager.state.binance_connected:
             try:
                 if self.state_manager.state.is_paused or not self.config.LIVE_TRADING:
                     await asyncio.sleep(self.config.SCAN_SECONDS)
                     continue
                 
                 self.state_manager.state.status = BotStatus.SCANNING
-                self.state_manager.state.last_scan_time = datetime.utcnow()
+                self.state_manager.state.last_scan_time = datetime.now(timezone.utc)
                 
                 symbols = await self.signal_engine.get_top_volume_symbols()
                 candidates = []
                 
                 for symbol in symbols:
-                    candles = await self.signal_engine.get_candles(symbol, self.config.INTERVAL)
-                    if not candles:
+                    try:
+                        candles = await self.signal_engine.get_candles(symbol, self.config.INTERVAL)
+                        if not candles:
+                            continue
+                        
+                        signal = self.signal_engine.calculate_signal(symbol, candles)
+                        if signal:
+                            candidates.append(signal)
+                    except Exception as e:
+                        logger.debug(f"Error processing {symbol}: {e}")
                         continue
-                    
-                    signal = self.signal_engine.calculate_signal(symbol, candles)
-                    if signal:
-                        candidates.append(signal)
                 
                 self.state_manager.signal_candidates = sorted(
                     candidates, key=lambda x: x.final_score, reverse=True
@@ -1360,6 +1341,8 @@ class LiveTradingBot:
                 
                 await asyncio.sleep(self.config.SCAN_SECONDS)
             
+            except asyncio.CancelledError:
+                break
             except Exception as e:
                 logger.error(f"Scan loop error: {e}")
                 await asyncio.sleep(self.config.SCAN_SECONDS)
@@ -1384,7 +1367,7 @@ class LiveTradingBot:
             
             if order:
                 self.state_manager.state.status = BotStatus.POSITION_OPEN
-                self.state_manager.state.last_entry_time = datetime.utcnow()
+                self.state_manager.state.last_entry_time = datetime.now(timezone.utc)
                 
                 avg_price = float(order.get("avgPrice", signal.entry_price))
                 
@@ -1398,7 +1381,7 @@ class LiveTradingBot:
     
     async def _update_loop(self):
         """Update bot state."""
-        while self.is_running:
+        while self.is_running and self.state_manager.state.binance_connected:
             try:
                 account_data, latency = await self.binance.get_account()
                 self.state_manager.state.rest_latency_ms = latency
@@ -1413,10 +1396,12 @@ class LiveTradingBot:
                     if self.state_manager.state.status == BotStatus.POSITION_OPEN:
                         self.state_manager.state.status = BotStatus.IDLE
                 
-                self.state_manager.state.last_update = datetime.utcnow()
+                self.state_manager.state.last_update = datetime.now(timezone.utc)
                 
                 await asyncio.sleep(5)
             
+            except asyncio.CancelledError:
+                break
             except Exception as e:
                 logger.error(f"Update loop error: {e}")
                 await asyncio.sleep(5)
@@ -1427,6 +1412,8 @@ class LiveTradingBot:
             try:
                 await asyncio.sleep(30)
                 logger.debug(f"Bot status: {self.state_manager.state.status.value}")
+            except asyncio.CancelledError:
+                break
             except Exception as e:
                 logger.error(f"Heartbeat error: {e}")
     
@@ -1461,16 +1448,17 @@ class LiveTradingBot:
 # ============================================================================
 
 app = FastAPI()
-bot: Optional[LiveTradingBot] = None
 config: Optional[Config] = None
+bot: Optional[LiveTradingBot] = None
+bot_task: Optional[asyncio.Task] = None
 
 class StatusResponse(BaseModel):
     status: str
     armed: bool
-    market_ws: bool
-    user_stream: bool
+    binance_connected: bool
     latency_ms: float
     last_update: str
+    error_message: str
 
 class PositionResponse(BaseModel):
     symbol: Optional[str] = None
@@ -1489,6 +1477,29 @@ class WalletResponse(BaseModel):
     realized_pnl: float
     total_pnl: float
 
+@app.on_event("startup")
+async def startup_event():
+    """Start bot task on FastAPI startup."""
+    global bot_task
+    if bot and bot_task is None:
+        bot_task = asyncio.create_task(bot.run_forever())
+        logger.info("Bot task started")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Cancel bot task on FastAPI shutdown."""
+    global bot_task
+    if bot_task:
+        bot_task.cancel()
+        try:
+            await bot_task
+        except asyncio.CancelledError:
+            pass
+        logger.info("Bot task cancelled")
+    
+    if bot:
+        await bot.binance.close_session()
+
 @app.get("/")
 async def dashboard_page():
     """Serve dashboard HTML."""
@@ -1501,10 +1512,10 @@ async def get_status():
     return StatusResponse(
         status=bot.state_manager.state.status.value,
         armed=config.LIVE_TRADING and config.I_UNDERSTAND_THIS_USES_REAL_MONEY,
-        market_ws=bot.state_manager.state.market_ws_connected,
-        user_stream=bot.state_manager.state.user_stream_connected,
+        binance_connected=bot.state_manager.state.binance_connected,
         latency_ms=bot.state_manager.state.rest_latency_ms,
-        last_update=bot.state_manager.state.last_update.isoformat()
+        last_update=bot.state_manager.state.last_update.isoformat(),
+        error_message=bot.state_manager.state.error_message
     )
 
 @app.get("/api/position", response_model=PositionResponse)
@@ -1582,6 +1593,8 @@ async def websocket_dashboard(websocket: WebSocket):
             data = {
                 "status": bot.state_manager.state.status.value,
                 "armed": config.LIVE_TRADING and config.I_UNDERSTAND_THIS_USES_REAL_MONEY,
+                "binance_connected": bot.state_manager.state.binance_connected,
+                "error_message": bot.state_manager.state.error_message,
                 "position": None,
                 "wallet": {
                     "balance": bot.state_manager.state.wallet_balance,
@@ -1591,7 +1604,7 @@ async def websocket_dashboard(websocket: WebSocket):
                     "total_pnl": bot.state_manager.state.total_pnl,
                 },
                 "candidates": [asdict(c) for c in bot.state_manager.signal_candidates[:5]],
-                "last_update": datetime.utcnow().isoformat()
+                "last_update": datetime.now(timezone.utc).isoformat()
             }
             
             if bot.state_manager.state.open_position:
@@ -1659,6 +1672,7 @@ DASHBOARD_HTML = """
             display: flex;
             gap: 20px;
             font-size: 14px;
+            flex-wrap: wrap;
         }
         
         .status-item {
@@ -1728,6 +1742,16 @@ DASHBOARD_HTML = """
             color: #ff4444;
         }
         
+        .error-box {
+            background: rgba(255, 68, 68, 0.2);
+            border: 1px solid #ff4444;
+            border-radius: 5px;
+            padding: 10px;
+            margin-bottom: 10px;
+            color: #ff8888;
+            font-size: 12px;
+        }
+        
         .button-group {
             display: flex;
             gap: 10px;
@@ -1754,6 +1778,12 @@ DASHBOARD_HTML = """
             background: #00ff88;
             transform: translateY(-2px);
             box-shadow: 0 5px 15px rgba(0,255,136,0.3);
+        }
+        
+        button:disabled {
+            background: #666;
+            cursor: not-allowed;
+            opacity: 0.5;
         }
         
         button.danger {
@@ -1843,13 +1873,18 @@ DASHBOARD_HTML = """
             <div class="status-bar">
                 <div class="status-item">
                     <div class="status-indicator" id="status-indicator"></div>
-                    <span id="status-text">LOADING...</span>
+                    <span id="status-text">CONNECTING...</span>
                 </div>
                 <div class="status-item" id="armed-status">
                     <span class="not-armed">🔒 NOT ARMED</span>
                 </div>
+                <div class="status-item" id="binance-status">
+                    <span class="not-armed">📡 CONNECTING...</span>
+                </div>
             </div>
         </header>
+        
+        <div id="error-box" style="display:none;"></div>
         
         <div class="grid">
             <div class="card">
@@ -1944,6 +1979,22 @@ DASHBOARD_HTML = """
             } else {
                 indicator.classList.remove('active');
                 document.getElementById('armed-status').innerHTML = '<span class="not-armed">🔒 NOT ARMED</span>';
+            }
+            
+            // Binance connection
+            if (data.binance_connected) {
+                document.getElementById('binance-status').innerHTML = '<span class="armed">📡 BINANCE OK</span>';
+            } else {
+                document.getElementById('binance-status').innerHTML = '<span class="not-armed">📡 BINANCE ERROR</span>';
+            }
+            
+            // Error message
+            if (data.error_message) {
+                const errorBox = document.getElementById('error-box');
+                errorBox.innerHTML = '<div class="error-box">⚠️ ' + data.error_message + '</div>';
+                errorBox.style.display = 'block';
+            } else {
+                document.getElementById('error-box').style.display = 'none';
             }
             
             // Wallet
@@ -2041,26 +2092,19 @@ DASHBOARD_HTML = """
 # MAIN
 # ============================================================================
 
-async def main():
-    """Main entry point."""
-    global bot, config
+def main():
+    """Main entry point - sync function."""
+    global config, bot
     
     config = load_config()
     
     if not config.BINANCE_API_KEY or not config.BINANCE_API_SECRET:
-        print("ERROR: API credentials not configured in .env.live")
-        return
+        logger.warning("⚠️  No API credentials configured - Dashboard will run without trading")
     
     bot = LiveTradingBot(config)
     
-    def run_bot():
-        asyncio.run(bot.run())
-    
-    import threading
-    bot_thread = threading.Thread(target=run_bot, daemon=True)
-    bot_thread.start()
-    
-    await asyncio.sleep(2)
+    logger.info(f"Starting FastAPI server on {config.HOST}:{config.PORT}")
+    logger.info(f"Dashboard: http://{config.HOST}:{config.PORT}")
     
     uvicorn.run(
         app,
@@ -2070,4 +2114,4 @@ async def main():
     )
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
